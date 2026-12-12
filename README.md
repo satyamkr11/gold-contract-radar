@@ -25,9 +25,7 @@ Open the loopback URL printed by Streamlit. On macOS/Linux use `.venv/bin/python
 
 ## Dashboard
 
-![Dashboard overview, showing the four normalized contract snapshots](docs/dashboard-overview.png)
-
-[Open the backtest view](docs/dashboard-backtest.png), captured from the same bundled dataset. The view shows unresolved positions instead of extrapolating market performance.
+Run the Streamlit command above to inspect contract snapshots, spreads, backtests, coverage, and data quality locally. Screenshots containing exchange market data are intentionally not distributed.
 
 ## Pipeline
 
@@ -66,7 +64,7 @@ See [MCX gold contracts](https://www.mcxindia.com/en/products/bullion/gold) for 
 | Default exact-expiry simulation | 0 completed trades; 6 positions remain open/unresolved |
 | Realized gross/net P&L | INR 0 for closed positions only, not a return estimate |
 
-No external market series or fake backtest outcomes were added. The repository's pre-existing files identify the data as MCX daily Bhavcopy; file contents and date coverage were checked locally, but the source exports and redistribution terms were not independently authenticated. Obtain additional permitted exports through the [MCX Bhavcopy page](https://www.mcxindia.com/market-data/bhavcopy) and drop compatible files into `data/raw/`. If exchange endpoints change, use the manual download route; network-free tests do not require the automated downloader.
+No external market series or fake backtest outcomes were added. The repository's pre-existing files identify the data as MCX daily Bhavcopy; file contents and date coverage were checked locally, but the source exports and redistribution terms were not independently authenticated. Obtain additional permitted exports through the [MCX Bhavcopy page](https://www.mcxindia.com/market-data/bhavcopy) and drop compatible files into `data/raw/`. Use the manual download route unless you have permission for automated access. Network-free tests do not require the automated downloader. Check the exchange terms before publishing raw or derived market data.
 
 ### Backtest limits
 
