@@ -91,7 +91,7 @@ def normalize_price(price: float, symbol: str) -> float:
         P_normalized = Raw_Quote / (Quote_Unit_Grams * (Purity_Fineness / 1000.0))
                      = Raw_Quote / Fine_Gold_Per_Quote_Unit
     """
-    if pd.isna(price) or price <= 0:
+    if pd.isna(price) or not np.isfinite(price) or price <= 0:
         return np.nan
     spec = get_contract_spec(symbol)
     return float(price) / spec.fine_gold_per_quote_unit
@@ -99,7 +99,7 @@ def normalize_price(price: float, symbol: str) -> float:
 
 def denormalize_price(norm_price: float, symbol: str) -> float:
     """Convert normalized ₹/g fine gold price back to contract's raw quote units."""
-    if pd.isna(norm_price) or norm_price <= 0:
+    if pd.isna(norm_price) or not np.isfinite(norm_price) or norm_price <= 0:
         return np.nan
     spec = get_contract_spec(symbol)
     return float(norm_price) * spec.fine_gold_per_quote_unit
@@ -107,7 +107,7 @@ def denormalize_price(norm_price: float, symbol: str) -> float:
 
 def calculate_lot_value(price: float, symbol: str) -> float:
     """Calculate the total rupee notional value of 1 full contract lot."""
-    if pd.isna(price) or price <= 0:
+    if pd.isna(price) or not np.isfinite(price) or price <= 0:
         return np.nan
     spec = get_contract_spec(symbol)
     # lot value = price * (lot_size_grams / quote_unit_grams)
@@ -132,11 +132,10 @@ def add_normalized_columns(df: pd.DataFrame) -> pd.DataFrame:
     lot_multipliers = df_out["symbol"].apply(lambda s: CONTRACT_SPECS[s].lot_size_grams / CONTRACT_SPECS[s].quote_unit_grams if s in CONTRACT_SPECS else np.nan)
     fine_gold_lots = df_out["symbol"].apply(lambda s: CONTRACT_SPECS[s].fine_gold_per_lot if s in CONTRACT_SPECS else np.nan)
 
-    df_out["norm_close"] = df_out["close"] / fine_units
-    df_out["norm_open"] = df_out["open"] / fine_units
-    df_out["norm_high"] = df_out["high"] / fine_units
-    df_out["norm_low"] = df_out["low"] / fine_units
-    df_out["lot_value_inr"] = df_out["close"] * lot_multipliers
+    for field in ("close", "open", "high", "low"):
+        quote = pd.to_numeric(df_out[field], errors="coerce")
+        df_out[f"norm_{field}"] = quote.where(np.isfinite(quote) & (quote > 0)) / fine_units
+    df_out["lot_value_inr"] = df_out["norm_close"] * fine_units * lot_multipliers
     df_out["fine_gold_lot_grams"] = fine_gold_lots
 
     return df_out

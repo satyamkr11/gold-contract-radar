@@ -1,159 +1,79 @@
-# 🪙 Gold Contract Radar — MCX Commodity Derivatives Intelligence
+# Gold Contract Radar
 
-**Hack in Hills '26 — Problem 3: Commodity Derivatives Intelligence**  
-*Built for production-grade cross-contract relative value analysis, normalization, liquidity filtering, and walk-forward quantitative backtesting on Multi Commodity Exchange of India (MCX) Gold derivatives.*
+An auditable research dashboard for comparing relative prices across MCX Gold Mini, Gold Ten, Gold Guinea, and Gold Petal futures. Built for Hack in Hills '26 (Commodity Derivatives Intelligence), then hardened as a portfolio project. It is an educational research tool, not trading advice or a production execution system.
 
----
+## What it does
 
-## 📌 Project Overview
+- Validates daily Bhavcopy CSVs, keeps supported `FUTCOM` rows, and deduplicates by trade date, symbol, and expiry.
+- Converts quotes to INR per gram of fine gold, then compares exact-expiry, matching maturity rank, or all-pairs spreads.
+- Keeps each pair and expiry history separate. Rolling spread statistics use only the prior ten pair observations; no signal is emitted for incomplete or zero-dispersion histories.
+- Simulates both legs at a real, positive, recorded open on the next observed session. It never substitutes the closing quote or invents an exit at the entry price.
+- Separates gross results, side-specific fees and modeled slippage. It shows unresolved positions and suppresses unsupported profitability claims.
 
-Gold derivatives on MCX are traded across multiple contract variants designed for different market participants (institutional, retail, jewellers, and systematic prop desks):
-1. **GOLDM (Gold Mini)**
-2. **GOLDTEN (Gold 10)**
-3. **GOLDGUINEA (Gold Guinea)**
-4. **GOLDPETAL (Gold Petal)**
+## Quick start
 
-Each contract differs in **lot size**, **quotation unit**, **purity/fineness**, and **expiry schedule**. Because quotes are not on an identical physical basis, raw prices cannot be compared directly without miscalculating spreads.
+Requires Python 3.13. The versions of direct dependencies tested are pinned in `requirements.txt`.
 
-**Gold Contract Radar** solves this by:
-- Ingesting official MCX Bhavcopy data with full schema validation and sanitization.
-- Normalizing all quotes to a common standard: **₹ per gram of 100% fine gold equivalent**.
-- Computing cross-contract pairwise spreads and strictly no-lookahead rolling Z-scores.
-- Modeling realistic statutory exchange fees, taxes (CTT, Stamp Duty, GST), brokerage, and slippage.
-- Executing a walk-forward backtester that respects physical contract expiries and avoids synthetic data.
-- Providing an interactive Streamlit intelligence dashboard.
-
----
-
-## 📐 MCX Gold Contract Specifications
-
-| Symbol | Contract Name | Physical Lot Size | Quotation Unit | Purity (Fineness) | Fine Gold / Lot | Tick Size | Divisor ($U_{quote} \times Purity$) |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **GOLDM** | Gold Mini | 100 grams | per 10 grams | 995 (99.5% pure) | 99.50 grams | ₹1.00 | **9.9500** |
-| **GOLDTEN** | Gold 10 | 10 grams | per 10 grams | 999 (99.9% pure) | 9.99 grams | ₹1.00 | **9.9900** |
-| **GOLDGUINEA**| Gold Guinea | 8 grams | per 8 grams | 999 (99.9% pure) | 7.992 grams | ₹1.00 | **7.9920** |
-| **GOLDPETAL** | Gold Petal | 1 gram | per 1 gram | 999 (99.9% pure) | 0.999 grams | ₹1.00 | **0.9990** |
-
----
-
-## 🧮 Mathematical Normalization Methodology
-
-The raw exchange quotation $Q$ is quoted in rupees per Quotation Unit ($U_{quote}$ grams of alloy at purity $P_{fineness}$).
-
-### 1. Fine Gold Normalization Formula
-$$\text{Fine Gold per Quote Unit} = U_{quote} \times \left(\frac{P_{fineness}}{1000}\right)$$
-
-$$P_{normalized} = \frac{Q}{\text{Fine Gold per Quote Unit}} = \frac{Q}{U_{quote} \times (P_{fineness} / 1000)} \quad (\text{₹ / gram of 100\% fine gold})$$
-
-- **GOLDM**: $P_{norm} = \frac{Q}{10 \times 0.995} = \frac{Q}{9.95}$
-- **GOLDTEN**: $P_{norm} = \frac{Q}{10 \times 0.999} = \frac{Q}{9.99}$
-- **GOLDGUINEA**: $P_{norm} = \frac{Q}{8 \times 0.999} = \frac{Q}{7.992}$
-- **GOLDPETAL**: $P_{norm} = \frac{Q}{1 \times 0.999} = \frac{Q}{0.999}$
-
-### 2. Relative Value Pair Spreads
-For Leg A and Leg B on trade date $t$:
-$$\text{Spread}_{A-B}(t) = P_{norm, A}(t) - P_{norm, B}(t) \quad (\text{₹ / gram fine gold})$$
-
-$$\text{Spread}_{\%}(t) = \left(\frac{P_{norm, A}(t) - P_{norm, B}(t)}{P_{norm, B}(t)}\right) \times 100$$
-
-### 3. Strict No-Lookahead Rolling Z-Score
-To prevent lookahead bias, rolling mean ($\mu$) and sample standard deviation ($\sigma$) at day $t$ are calculated **strictly from historical observations preceding day $t$** ($t-W$ to $t-1$):
-$$\mu_{t-1} = \frac{1}{W} \sum_{k=1}^{W} \text{Spread}(t-k), \quad \sigma_{t-1} = \sqrt{\frac{1}{W-1} \sum_{k=1}^{W} (\text{Spread}(t-k) - \mu_{t-1})^2}$$
-
-$$Z(t) = \frac{\text{Spread}(t) - \mu_{t-1}}{\sigma_{t-1}}$$
-
-- **Overbought / Upper Threshold ($Z > Z_{entry}$):** Leg A overpriced relative to Leg B $\rightarrow$ **Short A / Long B**.
-- **Oversold / Lower Threshold ($Z < -Z_{entry}$):** Leg A underpriced relative to Leg B $\rightarrow$ **Long A / Short B**.
-- **Mean Reversion Target ($|Z| \le Z_{exit}$):** Dislocation resolved $\rightarrow$ **Exit / Close Spread**.
-- **Risk Stop ($|Z| \ge Z_{stop}$):** Spread diverges beyond tolerance $\rightarrow$ **Stop Loss Triggered**.
-
----
-
-## 💸 Cost & Liquidity Friction Model
-
-Relative value spreads are only tradable if expected convergence exceeds execution friction. The engine implements:
-1. **Exchange Turnover Fees:** 0.0021% on total traded turnover.
-2. **CTT (Commodity Transaction Tax):** 0.01% on non-agri futures sell side turnover.
-3. **Stamp Duty:** 0.002% on buy side turnover.
-4. **SEBI Regulatory Fee:** 0.0001% on turnover.
-5. **GST:** 18% applied on (Brokerage + Exchange Fees + SEBI Fees).
-6. **Brokerage:** Configurable (default: flat ₹20/order).
-7. **Slippage:** Configurable per leg (default: 2.0 basis points).
-8. **Liquidity Filters:** Minimum Volume (default: 5 lots), Minimum Open Interest (default: 10 lots), Minimum Traded Value (₹1.0 Lakh).
-
----
-
-## 🧪 Walk-Forward Backtesting Rules
-
-- **Signal Generation:** Generated at close of Day $t$.
-- **Execution Timing:** Executed no earlier than Day $t+1$ at Open/Close prices (zero lookahead).
-- **Contract Identity:** Positions are explicitly bound to `(Symbol, ExpiryDate)`.
-- **Physical Expiry Protection:** Positions are systematically closed/rolled $N$ days before expiry (default: 2 days) to avoid physical delivery tender cycles.
-- **Statistical Sufficiency Check:** If the dataset contains insufficient daily files ($< 15$ trade dates), the system explicitly reports **"Insufficient historical data"** rather than fabricating fake fills or synthetic history.
-
----
-
-## 📂 Project Architecture
-
-```
-gold-contract-radar/
-├── app.py                     # Interactive Streamlit intelligence dashboard
-├── pytest.ini                 # Pytest configuration
-├── README.md                  # System documentation and quantitative specifications
-├── data/
-│   ├── raw/                   # Raw unmodified MCX Bhavcopy CSV files
-│   │   └── BhavCopyDateWise_01102026.csv
-│   └── processed/             # Cleaned and normalized datasets
-│       ├── gold_master.csv
-│       └── gold_master.parquet
-├── src/
-│   ├── __init__.py
-│   ├── cleaner.py             # Data inspection, whitespace normalization, schema validation
-│   ├── normalization.py       # Contract specs and ₹/g fine gold normalization
-│   ├── relative_value.py      # Cross-contract spreads and no-lookahead rolling Z-scores
-│   ├── filters.py             # Cost model, statutory taxes, and liquidity filters
-│   ├── pipeline.py            # Multi-file Bhavcopy ingestion and MCX downloader interface
-│   └── backtest.py            # Walk-forward backtester and statistical sufficiency auditor
-└── tests/
-    └── test_radar.py          # Complete unit test suite (9 passing tests)
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m streamlit run app.py --server.address=127.0.0.1
 ```
 
----
+Open the loopback URL printed by Streamlit. On macOS/Linux use `.venv/bin/python` instead. To explicitly export CSV and Parquet snapshots, run `python -c "from src.pipeline import MCXDataPipeline; _, report = MCXDataPipeline().ingest_all(); print(report)"` with the same virtual environment. Launching the dashboard does not overwrite the tracked snapshots.
 
-## 🚀 How to Run
+## Dashboard
 
-### 1. Run Unit Tests
-```bash
-python -m pytest
+Run the Streamlit command above to inspect contract snapshots, spreads, backtests, coverage, and data quality locally. Screenshots containing exchange market data are intentionally not distributed.
+
+## Pipeline
+
+```mermaid
+flowchart LR
+    A["Daily Bhavcopy CSV"] --> B["Validate schema, dates & supported contracts"]
+    B --> C["Deduplicate and normalize quotes"]
+    C --> D["Build exact-expiry spread series"]
+    D --> E["Lagged rolling statistics at close"]
+    E --> F["Next observed open: validate two legs & expiry"]
+    F --> G["Buy/sell-specific costs and realized P&L"]
+    G --> H["Streamlit dashboard and trade log"]
 ```
 
-### 2. Run Data Pipeline & Export Processed Data
-```bash
-python -c "from src.pipeline import MCXDataPipeline; p = MCXDataPipeline(); df, res = p.ingest_all(); print('Ingested', len(df), 'rows into', res.parquet_path)"
-```
+## Contract math
 
-### 3. Launch Streamlit Intelligence Dashboard
-```bash
-streamlit run app.py
-```
-Open your browser at `http://localhost:8502`.
+The model uses `normalized quote = raw INR quote / (quotation grams x purity fraction)`. A full lot is `raw INR quote x physical lot grams / quotation grams`.
 
----
+| Contract | Lot (g) | Quote unit (g) | Fineness | Fine gold per quote (g) |
+|---|---:|---:|---:|---:|
+| GOLDM | 100 | 10 | 995/1000 | 9.950 |
+| GOLDTEN | 10 | 10 | 999/1000 | 9.990 |
+| GOLDGUINEA | 8 | 8 | 999/1000 | 7.992 |
+| GOLDPETAL | 1 | 1 | 999/1000 | 0.999 |
 
-## 📊 Dashboard Modules
+See [MCX gold contracts](https://www.mcxindia.com/en/products/bullion/gold) for expiry-specific specifications. The engine uses a fixed table for the bundled historical sample; independently check the relevant exchange circulars before applying it to other contract periods.
 
-1. **📍 TODAY:** Snapshot of active contract prices, normalized ₹/g fine values, volume, open interest, liquidity badges, and instant pairwise spreads.
-2. **📈 SPREADS:** Interactive spread visualizer with exact expiry date, nearest cycle ($M_1, M_2\dots$), and all-pairs pairing modes, rolling Z-score indicator, trade signals, and breakeven cost estimator.
-3. **🧪 BACKTEST:** Strict walk-forward quantitative simulator with configurable lookback, Z-thresholds, slippage, and statistical sufficiency checks. Disaggregates Gross Profit Factor vs Net Profit Factor after friction.
-4. **📅 CALENDAR:** Full contract lifecycle matrix, delivery units, tick sizes, and listing dates.
-5. **🩺 DATA HEALTH:** Automated audit checklist of schema conformance, authoritative internal MCX date verification, deduplication, and data integrity.
+## Verification on the bundled sample
 
----
+| Check | Observed result |
+|---|---|
+| CSVs accepted | 15 / 15 |
+| Raw rows scanned | 236,289 |
+| Deduplicated supported gold rows | 360 |
+| Observed sessions | 15, from 2026-08-28 to 2026-10-01; not continuous |
+| Default exact-expiry simulation | 0 completed trades; 6 positions remain open/unresolved |
+| Realized gross/net P&L | INR 0 for closed positions only, not a return estimate |
 
-## ⚠️ Key Assumptions & Quantitative Methodology
+No external market series or fake backtest outcomes were added. The repository's pre-existing files identify the data as MCX daily Bhavcopy; file contents and date coverage were checked locally, but the source exports and redistribution terms were not independently authenticated. Obtain additional permitted exports through the [MCX Bhavcopy page](https://www.mcxindia.com/market-data/bhavcopy) and drop compatible files into `data/raw/`. Use the manual download route unless you have permission for automated access. Network-free tests do not require the automated downloader. Check the exchange terms before publishing raw or derived market data.
 
-- **Relative Value vs Prediction:** This system is strictly an MCX Commodity Derivatives Intelligence engine for cross-contract relative value dislocation analysis; it does not attempt unconstrained directional price prediction.
-- **Settlement Prices vs Executable Fills:** Daily Bhavcopy settlement prices represent official exchange mark-to-market prices. Real-time intraday bid/ask spreads may vary.
-- **Volume & Open Interest as Liquidity Proxies:** High volume does not represent order-book market depth; the slippage and friction model should be calibrated accordingly.
-- **Contract Availability:** GOLDTEN only exists across its actual listed horizon; historical data prior to listing is never fabricated.
-- **Gross vs Net Friction Reality:** Raw statistical spread convergence may produce positive gross gains, but statutory taxes (CTT, Stamp Duty, GST, Exchange charges) and slippage establish a high hurdle rate. Transparent modeling exposes whether an opportunity is genuinely executable.
+### Backtest limits
+
+- Simulated 100g of equivalent fine-gold exposure per leg is a normalized research unit, not an integer-lot hedge. Neither inventory/margin requirements nor order book fills are modeled.
+- Volume, open interest, and value filters use both legs' **signal-day** observations. They are daily activity proxies, not a guarantee of fill at the next open.
+- The expiry guard is a configurable calendar-day buffer. Missing one leg's open near expiry can leave the exit unresolved. Nothing is filled at or after expiry; official tender/delivery calendars are not modeled.
+- Brokerage, levies, and slippage are editable modeling assumptions and not a live fee schedule. Duties apply to the actual modeled buy or sell turnover. No verified-loss denominator means profit factor is unavailable, not 99.
+- The app displays realized trades only; realized P&L and drawdown are not mark-to-market. Missing market sessions and an incomplete history prevent claims of statistical significance, profitability, or future performance.
+
+## Tests and CI
+
+The regression suite covers schema and duplicate handling, normalized quote math, strict lagged signals, valid next-open fills, two-leg liquidity, expiry blocks, missing exit prices, side-specific costs, and five-tab Streamlit startup. GitHub Actions runs the suite on pull requests and pushes to `main`.

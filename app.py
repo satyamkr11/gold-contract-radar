@@ -151,7 +151,7 @@ st.markdown("""
 @st.cache_data
 def load_and_process_pipeline():
     pipeline = MCXDataPipeline(raw_dir="data/raw", processed_dir="data/processed")
-    master_df, ingestion_res = pipeline.ingest_all(export_parquet=True)
+    master_df, ingestion_res = pipeline.ingest_all(export_parquet=False)
     return master_df, ingestion_res
 
 
@@ -306,7 +306,7 @@ with tab_today:
                         else:
                             st.markdown(f"<span class='status-badge-green'>🔼 RELATIVE UNDERVALUATION: {s_row['symbol_a']} cheap vs {s_row['symbol_b']}</span>", unsafe_allow_html=True)
                     with c_sig2:
-                        st.metric("Spread Dislocation", f"₹{s_row['spread_inr_g']:+,.2f}/g", delta=f"Z-Score: {s_row['z_score']:+.2f}")
+                        st.metric("Spread Dislocation", f"₹{s_row['spread_inr_g']:+,.2f}/g", delta=f"Z-Score: {s_row['z_score']:+.2f}" if pd.notna(s_row["z_score"]) else None)
                     with c_sig3:
                         # Friction estimate
                         notional_leg = s_row["norm_close_a"] * 100.0 # 100g basis
@@ -439,7 +439,7 @@ with tab_spreads:
                 elif sig == "MEAN_REVERTED_FLAT":
                     st.markdown("<span class='status-badge-green'>⚪ MEAN REVERTED (FLAT)</span>", unsafe_allow_html=True)
                 elif sig == "INSUFFICIENT_HISTORY":
-                    st.markdown("<span class='status-badge-amber'>⚠️ INSUFFICIENT HISTORY (<2 SESSIONS)</span>", unsafe_allow_html=True)
+                    st.markdown("<span class='status-badge-amber'>⚠️ INSUFFICIENT HISTORY (10 PRIOR OBSERVATIONS REQUIRED)</span>", unsafe_allow_html=True)
                 else:
                     st.markdown("<span class='status-badge-neutral'>⚪ NEUTRAL</span>", unsafe_allow_html=True)
 
@@ -485,7 +485,7 @@ with tab_spreads:
             c_c1, c_c2, c_c3 = st.columns(3)
             c_c1.metric("Est. Round-Trip Friction (₹)", f"₹{total_pair_cost:,.2f}")
             c_c2.metric("Breakeven Spread Hurdle", f"₹{breakeven_spread_inr:.2f} / g")
-            c_c3.metric("Net Advantage after Friction", f"₹{(abs(latest_row['spread_inr_g']) - breakeven_spread_inr):+,.2f} / g")
+            c_c3.metric("Absolute Spread Less Hurdle (Illustrative)", f"₹{(abs(latest_row['spread_inr_g']) - breakeven_spread_inr):+,.2f} / g")
 
             st.caption("Friction includes Flat Brokerage (₹20/order), Exchange Turnover Charges (0.0021%), CTT (0.01%), SEBI Fees, Stamp Duty (0.002%), GST (18%), and Assumed Slippage.")
 
@@ -498,14 +498,14 @@ with tab_backtest:
     num_available_dates = len(master_df["trade_date"].unique()) if not master_df.empty else 0
     
     st.caption(
-        f"Walk-forward simulation. Signals are generated at Day t close using past data strictly; orders execute on Day t+1. "
-        f"Positions are systematically closed 2 days prior to contract physical delivery notice."
+        "Historical simulation, not a trade recommendation. Signals use a 10-observation prior window. "
+        "Both legs must have a valid next observed session open. The expiry guard uses a two-calendar-day buffer, not the delivery notice schedule."
     )
 
     backtester = WalkForwardBacktester(
         cost_model=cost_model,
         liq_filter=liq_filter,
-        min_lookback_days=10,
+        min_lookback_days=15,
         days_before_expiry_exit=2,
         entry_z_threshold=z_entry,
         exit_z_threshold=z_exit,
@@ -521,6 +521,13 @@ with tab_backtest:
         # Sufficient Data: Show Full Backtest Metrics
         st.markdown(f"**Sample Size:** `{report.total_days_available} trading sessions` ({master_df['trade_date'].min()} to {master_df['trade_date'].max()}) | `{report.total_trades} completed walk-forward trades`")
 
+        if report.unclosed_positions:
+            st.warning(f"{report.unclosed_positions} open or unresolved positions are excluded from realized results.")
+        if not report.total_trades:
+            st.info("No completed fills in this sample. Zero realized P&L does not establish performance.")
+        else:
+            st.caption("Realized P&L reflects modeled fees and slippage only. The chart is not mark-to-market equity.")
+
         st.markdown("#### 1. Performance Overview")
         bm1, bm2, bm3 = st.columns(3)
         bm1.metric("Total Net P&L (Post-Friction)", f"₹{report.total_net_pnl_inr:,.2f}")
@@ -529,23 +536,16 @@ with tab_backtest:
 
         st.markdown("#### 2. Gross vs Net Disaggregation")
         c_g1, c_g2, c_n1, c_n2 = st.columns(4)
-        c_g1.metric("Gross Profit Factor", f"{report.gross_profit_factor:.2f}", help="Sum(Gross Gains) / Sum(|Gross Losses|)")
-        c_g2.metric("Gross Win Rate", f"{report.gross_win_rate_pct:.1f}% ({report.gross_winning_trades}/{report.total_trades})", help="Trades with gross_pnl > 0")
-        c_n1.metric("Net Profit Factor", f"{report.net_profit_factor:.2f}", help="Sum(Net Gains) / Sum(|Net Losses|)")
-        c_n2.metric("Net Win Rate", f"{report.win_rate_pct:.1f}% ({report.winning_trades}/{report.total_trades})", help="Trades with net_pnl > 0 after all friction")
+        c_g1.metric("Gross Profit Factor", f"{report.gross_profit_factor:.2f}" if report.gross_profit_factor is not None else "N/A", help="Sum(Gross Gains) / Sum(|Gross Losses|)")
+        c_g2.metric("Gross Win Rate", f"{report.gross_win_rate_pct:.1f}% ({report.gross_winning_trades}/{report.total_trades})" if report.total_trades else "N/A", help="Trades with gross_pnl > 0")
+        c_n1.metric("Net Profit Factor", f"{report.net_profit_factor:.2f}" if report.net_profit_factor is not None else "N/A", help="Sum(Net Gains) / Sum(|Net Losses|)")
+        c_n2.metric("Net Win Rate", f"{report.win_rate_pct:.1f}% ({report.winning_trades}/{report.total_trades})" if report.total_trades else "N/A", help="Trades with net_pnl > 0 after all friction")
 
         st.markdown("#### 3. Trade Profile & Drawdown")
         c_t1, c_t2, c_t3 = st.columns(3)
         c_t1.metric("Average Trade Net P&L", f"₹{report.avg_trade_net_pnl_inr:,.2f}")
         c_t2.metric("Median Trade Net P&L", f"₹{report.median_trade_net_pnl_inr:,.2f}")
         c_t3.metric("Maximum Drawdown", f"₹{report.max_drawdown_inr:,.2f}")
-
-        st.info(
-            "💡 **Quantitative Research Finding:** The strategy exhibits positive gross statistical convergence "
-            f"(Gross P&L: +₹{report.total_gross_pnl_inr:,.2f} | Gross Profit Factor: {report.gross_profit_factor:.2f} | Gross Win Rate: {report.gross_win_rate_pct:.1f}%), "
-            f"but statutory friction (Exchange Fees, CTT, Stamp Duty, GST, and Slippage: -₹{report.total_costs_inr:,.2f}) results in a net P&L of ₹{report.total_net_pnl_inr:,.2f}. "
-            "Observed gross relative-value gains were insufficient to overcome estimated transaction costs and slippage over this sample."
-        )
 
         if report.daily_equity_curve:
             eq_df = pd.DataFrame(report.daily_equity_curve)
@@ -626,31 +626,30 @@ with tab_health:
 
     h1, h2, h3, h4 = st.columns(4)
     h1.metric("Scanned Raw Files", f"{ingestion_res.total_files_scanned}")
-    h2.metric("Genuine Trading Sessions", f"{unique_d_count}")
+    h2.metric("Observed Trading Sessions", f"{unique_d_count}")
     h3.metric("Earliest Date", f"{earliest_d}")
     h4.metric("Latest Date", f"{latest_d}")
 
     h5, h6, h7, h8 = st.columns(4)
     h5.metric("Total Raw Records", f"{ingestion_res.total_raw_rows:,}")
     h6.metric("Cleaned Gold Records", f"{ingestion_res.total_gold_rows:,}")
-    h7.metric("GOLDM Coverage", f"{len(master_df[master_df['symbol'] == 'GOLDM']):,} rows")
-    h8.metric("GOLDTEN Coverage", f"{len(master_df[master_df['symbol'] == 'GOLDTEN']):,} rows")
+    h7.metric("GOLDM Coverage", f"{sum(master_df.get('symbol', pd.Series(dtype=str)) == 'GOLDM'):,} rows")
+    h8.metric("GOLDTEN Coverage", f"{sum(master_df.get('symbol', pd.Series(dtype=str)) == 'GOLDTEN'):,} rows")
 
     st.markdown("#### 🔍 Integrity Checklist")
     checklist = [
-        ("Authoritative Internal Date Parsing", True, "MCX 'Date' column inside CSV is used as authoritative trade date."),
-        ("Raw CSV Schema Conformance", True, "Expected columns mapped and verified."),
-        ("Whitespace Normalization", True, "Instrument Name and Symbol trimmed of whitespace and quotes."),
-        ("FUTCOM Filtering", True, "Only Commodity Futures filtered; Options/other instruments excluded."),
-        ("Gold Symbol Whitelist", True, "Strictly GOLDM, GOLDTEN, GOLDGUINEA, GOLDPETAL preserved."),
-        ("Date & Expiry Parsing", True, "Date and Expiry dates parsed into ISO date objects."),
-        ("Deduplication Check", True, "Duplicate files/records resolved; zero unresolved duplicate records."),
-        ("Physical Settlement Roll Protection", True, "Trades automatically closed before tender / expiry period."),
-        ("Parquet Master Storage", ingestion_res.parquet_path is not None, f"Exported to {ingestion_res.parquet_path}"),
+        ("CSV files accepted", ingestion_res.valid_files_processed,
+         f"{ingestion_res.total_files_scanned} sources scanned"),
+        ("Duplicate keys in cleaned rows",
+         None if master_df.empty else int(master_df.duplicated(["trade_date", "symbol", "expiry_date"]).sum()),
+         "trade date + symbol + expiry"),
+        ("Backtest unresolved positions", report.unclosed_positions, "These have no simulated exit P&L."),
     ]
-    for name, ok, desc in checklist:
-        badge = "🟢 PASS" if ok else "🔴 FAIL"
-        st.write(f"**{badge}** | **{name}**: {desc}")
+    for name, value, description in checklist:
+        st.write(f"**{name}:** {value if value is not None else 'N/A'}. {description}")
+    if ingestion_res.issues:
+        with st.expander("Review rejected sources and ingestion issues"):
+            st.write(ingestion_res.issues)
 
     st.markdown("---")
     st.markdown("#### Contract Coverage Matrix by Session Date")
@@ -658,4 +657,4 @@ with tab_health:
         coverage_df = master_df.groupby("trade_date")["symbol"].value_counts().unstack().fillna(0).astype(int)
         st.dataframe(coverage_df, width="stretch")
 
-    st.caption("ℹ️ *Limitation: Current dataset covers 15 genuine trading sessions from 28 Aug 2026 to 1 Oct 2026. Automated pipeline accepts additional daily Bhavcopy files seamlessly.*")
+    st.caption("Daily files can have gaps. File contents are validated locally; exchange provenance and tender eligibility are not independently certified.")

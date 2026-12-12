@@ -50,7 +50,9 @@ def compute_cross_sectional_spreads(
     if cleaned_df.empty:
         return pd.DataFrame()
 
-    df = add_normalized_columns(cleaned_df)
+    if matching_mode not in {"exact_expiry", "nearest_cycle", "all_pairs"}:
+        raise ValueError(f"Unknown matching mode: {matching_mode!r}")
+    df = add_normalized_columns(cleaned_df).sort_values(["symbol", "expiry_date"])
     spread_records = []
 
     # Group by trade date
@@ -80,7 +82,7 @@ def compute_cross_sectional_spreads(
                     p_a = c_a["norm_close"]
                     p_b = c_b["norm_close"]
 
-                    if pd.isna(p_a) or pd.isna(p_b) or p_b <= 0:
+                    if pd.isna(p_a) or pd.isna(p_b) or p_a <= 0 or p_b <= 0:
                         continue
 
                     spread_inr = p_a - p_b
@@ -131,11 +133,13 @@ def calculate_rolling_zscores(
     
     Z-score formula:
         Z_t = (Spread_t - Mean_{t-1..t-w}) / Std_{t-1..t-w}
-    or expanding if history length < lookback_window.
+    Require a full window of prior observations; no fabricated zero Z-scores.
     """
     if spread_series.empty:
         return spread_series
 
+    if lookback_window < 2:
+        raise ValueError("lookback_window must be at least 2")
     df = spread_series.copy()
     df["rolling_mean"] = np.nan
     df["rolling_std"] = np.nan
@@ -157,9 +161,8 @@ def calculate_rolling_zscores(
 
         for i in range(n):
             # Baseline is formed strictly from PAST data prior to index i
-            # when i >= 2, we use past observations [start_idx : i]
-            if i >= 2:
-                start_idx = max(0, i - lookback_window)
+            if i >= lookback_window:
+                start_idx = i - lookback_window
                 past_window = spreads[start_idx : i]
                 m = float(np.mean(past_window))
                 s = float(np.std(past_window, ddof=1)) if len(past_window) > 1 else float(np.std(past_window))
@@ -179,13 +182,7 @@ def calculate_rolling_zscores(
                     else:
                         signals[i] = "HOLD_OR_NEUTRAL"
                 else:
-                    z_scores[i] = 0.0
                     signals[i] = "ZERO_DISPERSION"
-            else:
-                means[i] = spreads[i]
-                stds[i] = 0.0
-                z_scores[i] = 0.0
-                signals[i] = "INSUFFICIENT_HISTORY"
 
         grp["rolling_mean"] = means
         grp["rolling_std"] = stds

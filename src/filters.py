@@ -26,18 +26,25 @@ class CostModel:
     def calculate_round_trip_cost(
         self,
         notional_value: float,
-        slippage_bps: float = 2.0,
-        num_orders: int = 2
+        slippage_bps: float | None = None,
+        num_orders: int = 2,
+        *,
+        sell_notional: float | None = None
     ) -> Dict[str, float]:
         """
         Calculate total round-trip friction for buying and later selling 1 leg.
-        Turnover = Buy notional + Sell notional ~ 2 * notional_value
+        Pass buy notional as the first argument and sell notional by keyword.
+        The symmetric estimate remains available when sell_notional is omitted.
         """
-        if notional_value <= 0:
-            return {"total_cost_inr": 0.0, "cost_pct": 0.0}
-
         buy_turnover = notional_value
-        sell_turnover = notional_value
+        sell_turnover = buy_turnover if sell_notional is None else sell_notional
+        slippage_bps = self.default_slippage_bps if slippage_bps is None else slippage_bps
+        if not all(np.isfinite(v) for v in (buy_turnover, sell_turnover, slippage_bps, num_orders)):
+            raise ValueError("Turnover, slippage and order count must be finite")
+        if buy_turnover <= 0 or sell_turnover <= 0:
+            return {"total_cost_inr": 0.0, "cost_pct": 0.0}
+        if slippage_bps < 0 or num_orders < 0:
+            raise ValueError("Slippage and order count cannot be negative")
         total_turnover = buy_turnover + sell_turnover
 
         brokerage = self.brokerage_per_order_inr * num_orders
@@ -77,9 +84,13 @@ class LiquidityFilter:
 
     def assess_contract(self, row: pd.Series) -> Tuple[bool, str]:
         """Check if contract meets minimum volume and open interest thresholds."""
-        vol = row.get("volume_lots", 0)
-        oi = row.get("open_interest_lots", 0)
-        val = row.get("value_lacs", 0.0)
+        try:
+            vol, oi, val = (float(row.get(k, np.nan)) for k in
+                            ("volume_lots", "open_interest_lots", "value_lacs"))
+        except (ValueError, TypeError):
+            return False, "Invalid signal-day liquidity fields"
+        if not all(np.isfinite(v) and v >= 0 for v in (vol, oi, val)):
+            return False, "Missing or invalid signal-day liquidity fields"
 
         reasons = []
         if vol < self.min_volume_lots:

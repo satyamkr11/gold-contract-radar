@@ -7,12 +7,13 @@ and provides an isolated interface/downloader for official MCX Bhavcopy sources.
 from dataclasses import dataclass
 from datetime import datetime, date, timedelta
 from pathlib import Path
+from io import BytesIO
 from typing import Dict, List, Optional, Tuple, Any
 import glob
 import pandas as pd
 import requests
 
-from src.cleaner import clean_bhavcopy_df, DataQualityReport, process_bhavcopy_file
+from src.cleaner import clean_bhavcopy_df, parse_trade_date
 from src.normalization import add_normalized_columns
 
 
@@ -78,13 +79,16 @@ class MCXDataDownloader:
             res = self.session.post(export_url, data=payload, timeout=15)
             
             if res.status_code == 200 and "Instrument Name" in res.text and "Symbol" in res.text:
-                # Validate date inside content
-                with open(dest_file, "w", encoding="utf-8") as f:
-                    f.write(res.text)
-                
-                # Check date validation
-                df_test = pd.read_csv(dest_file, nrows=10)
-                first_date = str(df_test.iloc[0]["Date"]).strip()
+                # Never leave a rejected response in the raw import folder.
+                df_test = pd.read_csv(BytesIO(res.content), dtype=str)
+                dates = df_test["Date"].map(parse_trade_date)
+                if df_test.empty or dates.isna().any() or set(dates) != {target_date}:
+                    return False, "Downloaded CSV has missing or unexpected internal dates.", None
+                cleaned, report = clean_bhavcopy_df(df_test)
+                if not report.is_valid or cleaned.empty:
+                    return False, "Downloaded CSV failed supported gold schema validation.", None
+                with dest_file.open("xb") as output:
+                    output.write(res.content)
                 return True, f"Successfully downloaded and validated for {target_date}", dest_file
             else:
                 return False, (
