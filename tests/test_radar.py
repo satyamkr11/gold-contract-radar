@@ -138,8 +138,12 @@ def test_no_lookahead_rolling_zscores():
     # Point 0: Insufficient history
     assert z_df.iloc[0]["signal"] == "INSUFFICIENT_HISTORY"
     
-    # Point 3 (Spike to 35.0): Window over points 1, 2, 3 -> mean ~ 19.33, std > 0, z > 1.5 -> signal SHORT_A_LONG_B
+    # Point 3 (35.0): only points 0, 1 and 2 enter the baseline.
+    assert z_df.iloc[3]["rolling_mean"] == pytest.approx(11.0)
+    assert z_df.iloc[3]["rolling_std"] == pytest.approx(1.0)
+    assert z_df.iloc[3]["z_score"] == pytest.approx(24.0)
     assert z_df.iloc[3]["signal"] == "SHORT_A_LONG_B"
+    assert z_df.iloc[:3]["z_score"].isna().all()
 
 
 def test_backtest_insufficient_data_handling():

@@ -5,13 +5,13 @@ realistic friction modeling, and statistical sufficiency checks.
 """
 
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date
 from typing import Dict, List, Optional, Tuple, Any
 import pandas as pd
 import numpy as np
 
 from src.filters import CostModel, LiquidityFilter
-from src.normalization import CONTRACT_SPECS, get_contract_spec
+from src.normalization import normalize_price
 from src.relative_value import calculate_rolling_zscores, compute_cross_sectional_spreads
 
 
@@ -52,6 +52,7 @@ class BacktestReport:
     min_days_required: int
     status_message: str
     total_trades: int = 0
+    unclosed_positions: int = 0
     winning_trades: int = 0         # Net winning trades (net_pnl > 0)
     losing_trades: int = 0          # Net losing trades (net_pnl <= 0)
     win_rate_pct: float = 0.0       # Net win rate %
@@ -61,9 +62,9 @@ class BacktestReport:
     total_gross_pnl_inr: float = 0.0
     total_costs_inr: float = 0.0
     total_net_pnl_inr: float = 0.0
-    gross_profit_factor: float = 0.0 # Sum(Gross Gains) / Sum(|Gross Losses|)
-    net_profit_factor: float = 0.0   # Sum(Net Gains) / Sum(|Net Losses|)
-    profit_factor: float = 0.0       # Alias for net_profit_factor
+    gross_profit_factor: Optional[float] = None # Sum(Gross Gains) / Sum(|Gross Losses|)
+    net_profit_factor: Optional[float] = None   # Sum(Net Gains) / Sum(|Net Losses|)
+    profit_factor: Optional[float] = None       # Alias for net_profit_factor
     avg_trade_net_pnl_inr: float = 0.0
     median_trade_net_pnl_inr: float = 0.0
     max_drawdown_inr: float = 0.0
@@ -79,6 +80,7 @@ class BacktestReport:
             "min_days_required": self.min_days_required,
             "status_message": self.status_message,
             "total_trades": self.total_trades,
+            "unclosed_positions": self.unclosed_positions,
             "winning_trades": self.winning_trades,
             "losing_trades": self.losing_trades,
             "win_rate_pct": self.win_rate_pct,
@@ -105,8 +107,8 @@ class WalkForwardBacktester:
     """
     Simulates cross-contract relative value arbitrage with strict execution timing:
     - Signals generated at close of Day t.
-    - Orders executed at Open (or next available close) of Day t+1.
-    - Positions closed prior to physical delivery notice / contract expiry.
+    - Orders use the next observed session open only; never substitute the close.
+    - The buffer is calendar days before expiry, not a verified delivery notice schedule.
     """
     def __init__(
         self,
@@ -117,7 +119,8 @@ class WalkForwardBacktester:
         entry_z_threshold: float = 2.0,
         exit_z_threshold: float = 0.5,
         stop_z_threshold: float = 3.5,
-        slippage_bps: float = 2.0
+        slippage_bps: float = 2.0,
+        z_window: int = 10,
     ):
         self.cost_model = cost_model or CostModel()
         self.liq_filter = liq_filter or LiquidityFilter()
@@ -127,6 +130,9 @@ class WalkForwardBacktester:
         self.exit_z_threshold = exit_z_threshold
         self.stop_z_threshold = stop_z_threshold
         self.slippage_bps = slippage_bps
+        if z_window < 2 or days_before_expiry_exit < 1:
+            raise ValueError("z_window must be >= 2 and expiry buffer >= 1 calendar day")
+        self.z_window = z_window
 
     def run(self, master_df: pd.DataFrame) -> BacktestReport:
         """
@@ -141,6 +147,11 @@ class WalkForwardBacktester:
                 status_message="No data provided for backtest.",
             )
 
+        master_df = master_df.copy()
+        for col in ("trade_date", "expiry_date"):
+            master_df[col] = pd.to_datetime(master_df[col], errors="raise").dt.date
+        master_df = master_df[master_df["trade_date"] <= master_df["expiry_date"]]
+        master_df = master_df.drop_duplicates(["trade_date", "symbol", "expiry_date"], keep="last")
         unique_dates = sorted(master_df["trade_date"].unique().tolist())
         num_days = len(unique_dates)
 
@@ -168,19 +179,36 @@ class WalkForwardBacktester:
 
         z_df = calculate_rolling_zscores(
             spreads_df,
-            lookback_window=min(10, num_days - 1),
+            lookback_window=self.z_window,
             entry_threshold=self.entry_z_threshold,
             exit_threshold=self.exit_z_threshold,
             stop_threshold=self.stop_z_threshold
         )
 
+        if not z_df["z_score"].notna().any():
+            return BacktestReport(
+                is_sufficient_data=False, total_days_available=num_days,
+                min_days_required=self.min_lookback_days,
+                status_message=f"No matched pair has {self.z_window} prior spread observations with nonzero dispersion.",
+            )
+
         # Simulate trades walk-forward
         completed_trades: List[BacktestTrade] = []
         open_positions: Dict[Tuple[str, date, str, date], BacktestTrade] = {}
         trade_id_counter = 1
+        pending_exits: Dict[Tuple[str, date, str, date], str] = {}
 
         # Date lookup maps for quick price querying
         df_indexed = master_df.set_index(["trade_date", "symbol", "expiry_date"])
+
+        def fill(session, symbol, expiry):
+            if session >= expiry:
+                return None
+            try:
+                raw = float(df_indexed.loc[(session, symbol, expiry), "open"])
+            except (KeyError, TypeError, ValueError):
+                return None
+            return (raw, normalize_price(raw, symbol)) if np.isfinite(raw) and raw > 0 else None
 
         for t_idx in range(len(unique_dates) - 1):
             curr_date = unique_dates[t_idx]
@@ -194,52 +222,29 @@ class WalkForwardBacktester:
                 pos = open_positions[pos_key]
                 sym_a, exp_a, sym_b, exp_b = pos_key
 
-                # Check expiry rule
-                days_to_exp_a = (exp_a - next_date).days
-                days_to_exp_b = (exp_b - next_date).days
-                is_near_expiry = (days_to_exp_a <= self.days_before_expiry_exit) or (days_to_exp_b <= self.days_before_expiry_exit)
-
-                # Check if prices exist on next_date
-                try:
-                    row_next_a = df_indexed.loc[(next_date, sym_a, exp_a)]
-                    row_next_b = df_indexed.loc[(next_date, sym_b, exp_b)]
-                except KeyError:
-                    # Contract no longer traded or missing
-                    is_near_expiry = True
-                    row_next_a = None
-                    row_next_b = None
-
-                # Find current Z-score signal on curr_date
+                # A missing/invalid open is not a fill. Keep an exit pending until a
+                # valid common pre-expiry open is present or report it as unresolved.
+                days_left = min((exp_a - next_date).days, (exp_b - next_date).days)
                 pair_z_row = day_z[(day_z["symbol_a"] == sym_a) & (day_z["expiry_a"] == exp_a) &
                                    (day_z["symbol_b"] == sym_b) & (day_z["expiry_b"] == exp_b)]
+                curr_z = pair_z_row["z_score"].iloc[0] if not pair_z_row.empty else np.nan
+                if pos_key not in pending_exits:
+                    if days_left <= self.days_before_expiry_exit:
+                        pending_exits[pos_key] = "EXPIRY_BUFFER"
+                    elif pd.notna(curr_z):
+                        adverse = curr_z if pos.direction == "SHORT_A_LONG_B" else -curr_z
+                        if adverse >= self.stop_z_threshold:
+                            pending_exits[pos_key] = "STOP_LOSS_TRIGGERED"
+                        elif adverse <= self.exit_z_threshold:
+                            pending_exits[pos_key] = "MEAN_REVERSION_TARGET_MET"
 
-                curr_z = pair_z_row["z_score"].values[0] if not pair_z_row.empty else 0.0
-
-                should_exit = False
-                exit_reason = ""
-
-                if is_near_expiry:
-                    should_exit = True
-                    exit_reason = "EXPIRY_ROLL_OR_SETTLEMENT"
-                elif abs(curr_z) <= self.exit_z_threshold:
-                    should_exit = True
-                    exit_reason = "MEAN_REVERSION_TARGET_MET"
-                elif abs(curr_z) >= self.stop_z_threshold:
-                    should_exit = True
-                    exit_reason = "STOP_LOSS_TRIGGERED"
-
-                if should_exit:
-                    # Execute exit on next_date
-                    if row_next_a is not None and row_next_b is not None:
-                        exit_price_a = float(row_next_a.get("open", row_next_a["close"]))
-                        exit_price_b = float(row_next_b.get("open", row_next_b["close"]))
-                        exit_norm_a = float(row_next_a["norm_close"])
-                        exit_norm_b = float(row_next_b["norm_close"])
-                    else:
-                        exit_price_a = pos.entry_raw_a
-                        exit_price_b = pos.entry_raw_b
-                        exit_norm_a = pos.entry_norm_a
-                        exit_norm_b = pos.entry_norm_b
+                if pos_key in pending_exits:
+                    fill_a, fill_b = fill(next_date, sym_a, exp_a), fill(next_date, sym_b, exp_b)
+                    if fill_a is None or fill_b is None:
+                        continue
+                    exit_price_a, exit_norm_a = fill_a
+                    exit_price_b, exit_norm_b = fill_b
+                    exit_reason = pending_exits.pop(pos_key)
 
                     pos.exit_date = next_date
                     pos.exit_raw_a = exit_price_a
@@ -260,17 +265,22 @@ class WalkForwardBacktester:
 
                     gross_pnl = pnl_a + pnl_b
                     
-                    # Transaction costs and slippage for roundtrip (entry + exit)
-                    notional_a = exit_norm_a * grams
-                    notional_b = exit_norm_b * grams
-                    cost_a = self.cost_model.calculate_round_trip_cost(notional_a, self.slippage_bps)["total_cost_inr"]
-                    cost_b = self.cost_model.calculate_round_trip_cost(notional_b, self.slippage_bps)["total_cost_inr"]
+                    # Each buy/sell is assessed at its own filled notional.
+                    entry_a, entry_b = pos.entry_norm_a * grams, pos.entry_norm_b * grams
+                    exit_a, exit_b = exit_norm_a * grams, exit_norm_b * grams
+                    long_a = pos.direction == "LONG_A_SHORT_B"
+                    buy_a, sell_a = (entry_a, exit_a) if long_a else (exit_a, entry_a)
+                    buy_b, sell_b = (exit_b, entry_b) if long_a else (entry_b, exit_b)
+                    cost_a = self.cost_model.calculate_round_trip_cost(
+                        buy_a, self.slippage_bps, sell_notional=sell_a)["total_cost_inr"]
+                    cost_b = self.cost_model.calculate_round_trip_cost(
+                        buy_b, self.slippage_bps, sell_notional=sell_b)["total_cost_inr"]
                     total_friction = cost_a + cost_b
 
                     pos.gross_pnl_inr = gross_pnl
                     pos.total_costs_inr = total_friction
                     pos.net_pnl_inr = gross_pnl - total_friction
-                    pos.return_pct = (pos.net_pnl_inr / (notional_a + notional_b)) * 100.0 if (notional_a + notional_b) > 0 else 0.0
+                    pos.return_pct = 100.0 * pos.net_pnl_inr / (entry_a + entry_b)
 
                     completed_trades.append(pos)
                     del open_positions[pos_key]
@@ -283,24 +293,23 @@ class WalkForwardBacktester:
                     if pos_key in open_positions:
                         continue  # already in position
 
-                    # Check next_date availability
-                    try:
-                        next_a = df_indexed.loc[(next_date, row["symbol_a"], row["expiry_a"])]
-                        next_b = df_indexed.loc[(next_date, row["symbol_b"], row["expiry_b"])]
-                    except KeyError:
+                    sym_a, exp_a, sym_b, exp_b = pos_key
+                    if min((exp_a - next_date).days, (exp_b - next_date).days) <= self.days_before_expiry_exit:
                         continue
-
-                    # Liquidity check
-                    l_ok, _ = self.liq_filter.assess_contract(next_a)
-                    if not l_ok:
+                    # Liquidity data are end-of-session; at the next open only
+                    # the previous session's volume/OI/value are known.
+                    prior_a = df_indexed.loc[(curr_date, sym_a, exp_a)]
+                    prior_b = df_indexed.loc[(curr_date, sym_b, exp_b)]
+                    if not all(self.liq_filter.assess_contract(leg)[0] for leg in (prior_a, prior_b)):
                         continue
+                    fill_a = fill(next_date, sym_a, exp_a)
+                    fill_b = fill(next_date, sym_b, exp_b)
+                    if fill_a is None or fill_b is None:
+                        continue
+                    entry_price_a, entry_norm_a = fill_a
+                    entry_price_b, entry_norm_b = fill_b
 
-                    entry_price_a = float(next_a.get("open", next_a["close"]))
-                    entry_price_b = float(next_b.get("open", next_b["close"]))
-                    entry_norm_a = float(next_a["norm_close"])
-                    entry_norm_b = float(next_b["norm_close"])
-
-                    # Standardize position size to 100 grams fine gold equivalent (standard 1 mini lot equivalent)
+                    # Hypothetical exposure, not an executable integer lot hedge.
                     fine_gold_grams = 100.0
 
                     trade = BacktestTrade(
@@ -340,12 +349,12 @@ class WalkForwardBacktester:
         # Gross Profit Factor: Sum(Gross Gains) / Sum(|Gross Losses|)
         gross_gains_sum = sum(t.gross_pnl_inr for t in gross_wins)
         gross_losses_sum = abs(sum(t.gross_pnl_inr for t in gross_losses))
-        gross_profit_factor = (gross_gains_sum / gross_losses_sum) if gross_losses_sum > 0 else (99.0 if gross_gains_sum > 0 else 0.0)
+        gross_profit_factor = (gross_gains_sum / gross_losses_sum) if gross_losses_sum > 0 else None
 
         # Net Profit Factor: Sum(Net Gains) / Sum(|Net Losses|)
         net_gains_sum = sum(t.net_pnl_inr for t in net_wins)
         net_losses_sum = abs(sum(t.net_pnl_inr for t in net_losses))
-        net_profit_factor = (net_gains_sum / net_losses_sum) if net_losses_sum > 0 else (99.0 if net_gains_sum > 0 else 0.0)
+        net_profit_factor = (net_gains_sum / net_losses_sum) if net_losses_sum > 0 else None
 
         avg_trade_net = (total_net / total_trades) if total_trades > 0 else 0.0
         median_trade_net = float(np.median([t.net_pnl_inr for t in completed_trades])) if completed_trades else 0.0
@@ -376,7 +385,12 @@ class WalkForwardBacktester:
                 "trade_id": t.trade_id,
                 "pair": t.pair,
                 "direction": t.direction,
+                "signal_date": str(t.signal_date),
                 "entry_date": str(t.entry_date),
+                "entry_quote_a": t.entry_raw_a,
+                "entry_quote_b": t.entry_raw_b,
+                "exit_quote_a": t.exit_raw_a,
+                "exit_quote_b": t.exit_raw_b,
                 "exit_date": str(t.exit_date),
                 "gross_pnl_inr": round(t.gross_pnl_inr, 2),
                 "total_costs_inr": round(t.total_costs_inr, 2),
@@ -393,6 +407,7 @@ class WalkForwardBacktester:
             min_days_required=self.min_lookback_days,
             status_message=f"Walk-forward simulation executed successfully across {num_days} trading dates.",
             total_trades=total_trades,
+            unclosed_positions=len(open_positions),
             winning_trades=len(net_wins),
             losing_trades=len(net_losses),
             win_rate_pct=net_win_rate,
